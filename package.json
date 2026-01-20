@@ -1,0 +1,50 @@
+{
+  "name": "@blockrun/alpha",
+  "version": "0.1.0",
+  "description": "AI-powered crypto trading MCP server with technical analysis, sentiment, and execution tools",
+  "main": "dist/index.js",
+  "bin": {
+    "alpha-mcp": "dist/index.js"
+  },
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "start": "node dist/index.js",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "mcp",
+    "trading",
+    "crypto",
+    "claude",
+    "ai",
+    "blockrun",
+    "technical-analysis",
+    "defi"
+  ],
+  "author": "BlockRun",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/blockrunai/alpha-mcp"
+  },
+  "homepage": "https://blockrun.ai",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "better-sqlite3": "^11.0.0",
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.11",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ]
+}
