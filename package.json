@@ -1,13 +1,13 @@
 {
   "name": "@blockrun/alpha",
   "version": "0.1.0",
+  "type": "module",
   "description": "AI-powered crypto trading MCP server with technical analysis, sentiment, and execution tools",
   "main": "dist/index.js",
   "bin": {
     "alpha-mcp": "dist/index.js"
   },
-  "type": "module",
-  "scripts": {
+    "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
     "start": "node dist/index.js",
@@ -31,6 +31,7 @@
   },
   "homepage": "https://blockrun.ai",
   "dependencies": {
+    "@blockrun/llm": "^0.2.0",
     "@modelcontextprotocol/sdk": "^1.0.0",
     "better-sqlite3": "^11.0.0",
     "zod": "^3.23.0"

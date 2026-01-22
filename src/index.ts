@@ -8,6 +8,25 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 
+// Dynamic import for @blockrun/llm (ESM export path is broken)
+let LLMClient: any;
+const loadLLM = async () => {
+  try {
+    // Try normal import first (in case package is fixed)
+    const llm = await import("@blockrun/llm");
+    LLMClient = llm.LLMClient;
+  } catch {
+    // Fall back to direct file path if exports are broken
+    const { createRequire } = await import("module");
+    const require = createRequire(import.meta.url);
+    const llmPath = require.resolve("@blockrun/llm");
+    // The CJS file is index.cjs in the same directory
+    const cjsPath = llmPath.replace("index.js", "index.cjs");
+    const llm = require(cjsPath);
+    LLMClient = llm.LLMClient;
+  }
+};
+
 // ============================================================================
 // Constants
 // ============================================================================
@@ -234,6 +253,25 @@ function loadWallet(): { address: string; privateKey: string } | null {
   return data;
 }
 
+// BlockRun LLM Client (lazy initialized)
+let blockrunClient: any = null;
+
+function getBlockRunClient(): any {
+  if (blockrunClient) return blockrunClient;
+
+  // Try to load private key from session file (same as blockrun-mcp)
+  const sessionPath = path.join(os.homedir(), ".blockrun", ".session");
+  if (fs.existsSync(sessionPath)) {
+    const privateKey = fs.readFileSync(sessionPath, "utf-8").trim();
+    if (privateKey.startsWith("0x")) {
+      blockrunClient = new LLMClient({ privateKey });
+      return blockrunClient;
+    }
+  }
+
+  return null;
+}
+
 // ============================================================================
 // Simple Vector Similarity (cosine similarity without external deps)
 // ============================================================================
@@ -404,10 +442,21 @@ server.tool(
         };
       }
 
-      // Get the most liquid pair
-      const pairs = data.pairs
+      // Get the most liquid pair (prioritize Base/Ethereum, but fall back to any chain)
+      let pairs = data.pairs
         .filter((p: any) => p.chainId === "base" || p.chainId === "ethereum")
         .sort((a: any, b: any) => (b.liquidity?.usd || 0) - (a.liquidity?.usd || 0));
+
+      // Fall back to all pairs if no Base/Ethereum pairs found
+      if (pairs.length === 0) {
+        pairs = data.pairs.sort((a: any, b: any) => (b.liquidity?.usd || 0) - (a.liquidity?.usd || 0));
+      }
+
+      if (pairs.length === 0) {
+        return {
+          content: [{ type: "text", text: `No DEX pairs found for ${token}` }],
+        };
+      }
 
       const topPair = pairs[0];
 
@@ -451,42 +500,74 @@ server.tool(
 
 server.tool(
   "alpha_sentiment",
-  "Get market sentiment from social media (requires BlockRun wallet for Twitter data)",
+  "Get market sentiment from X/Twitter via Grok (requires BlockRun wallet with USDC)",
   {
-    query: z.string().describe("Search query (e.g., 'ETH', 'Bitcoin price')"),
+    query: z.string().describe("Search query (e.g., 'ETH sentiment', '@VitalikButerin', 'crypto news')"),
+    max_results: z.number().optional().describe("Max results to return (default: 10)"),
   },
-  async ({ query }) => {
+  async ({ query, max_results = 10 }) => {
     try {
-      // Check for wallet
-      const wallet = loadWallet();
-      if (!wallet) {
+      const client = getBlockRunClient();
+      if (!client) {
         return {
           content: [{
             type: "text",
-            text: `Sentiment analysis requires a BlockRun wallet for Twitter data access.\n\nSetup:\n1. Run: claude mcp add blockrun npx @blockrun/mcp\n2. Fund wallet with USDC on Base\n\nAlternatively, use alpha_signal for technical analysis which is free.`
+            text: `Sentiment analysis requires BlockRun wallet.\n\nSetup:\n1. Run: claude mcp add blockrun npx @blockrun/mcp\n2. Run: blockrun_setup to create wallet\n3. Fund wallet with USDC on Base\n\nAlternatively, use alpha_signal for free technical analysis.`
           }],
         };
       }
 
-      // TODO: Call @blockrun/llm SDK twitter() function
-      // For now, return placeholder
+      // Call Grok with Twitter search enabled
+      const response = await client.chat("xai/grok-3", query, {
+        system: `You are a crypto market sentiment analyst. Analyze X/Twitter posts about the query.
+Return a JSON object with:
+- sentiment: "bullish" | "bearish" | "neutral"
+- score: -1.0 to 1.0
+- summary: brief analysis (2-3 sentences)
+- key_mentions: array of notable accounts/posts
+- trending_topics: related trending topics
+Max results to analyze: ${max_results}`,
+        search: true,
+      } as any);
+
+      // Try to parse as JSON, otherwise return raw response
+      let parsed;
+      try {
+        // Extract JSON from response if wrapped in markdown
+        const jsonMatch = response.match(/```json\n?([\s\S]*?)\n?```/) ||
+                          response.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          parsed = JSON.parse(jsonMatch[1] || jsonMatch[0]);
+        }
+      } catch {
+        // Return raw response if not JSON
+        parsed = { raw_response: response };
+      }
+
       return {
         content: [{
           type: "text",
           text: JSON.stringify({
             query,
-            note: "Sentiment analysis via BlockRun Twitter API coming soon. Use alpha_signal for technical analysis.",
-            placeholder: {
-              sentiment: "neutral",
-              score: 0,
-              mentions: 0,
-            }
+            source: "X/Twitter via Grok",
+            ...parsed,
           }, null, 2)
         }],
       };
     } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      // Check for insufficient balance
+      if (msg.includes("402") || msg.includes("balance") || msg.includes("insufficient")) {
+        return {
+          content: [{
+            type: "text",
+            text: `Insufficient USDC balance. Fund your wallet:\n1. Run: blockrun_wallet to get address\n2. Send USDC on Base network\n\nError: ${msg}`
+          }],
+          isError: true,
+        };
+      }
       return {
-        content: [{ type: "text", text: `Error: ${error instanceof Error ? error.message : "Unknown error"}` }],
+        content: [{ type: "text", text: `Error: ${msg}` }],
         isError: true,
       };
     }
@@ -868,6 +949,9 @@ server.tool(
 // ============================================================================
 
 async function main() {
+  // Load @blockrun/llm dynamically (ESM export is broken)
+  await loadLLM();
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error(`@blockrun/alpha MCP server v${VERSION} running`);
