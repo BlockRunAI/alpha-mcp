@@ -12,7 +12,7 @@ claude mcp add alpha npx @blockrun/alpha
 
 | Tool | Description |
 |------|-------------|
-| `alpha_signal` | Technical analysis (RSI, MACD, EMA) via Binance |
+| `alpha_signal` | Technical analysis (RSI, MACD, EMA) via CoinGecko |
 | `alpha_dex` | DEX market data via DexScreener |
 | `alpha_sentiment` | Social sentiment analysis (requires BlockRun wallet) |
 | `alpha_swap` | Token swaps on Base via 0x |
@@ -38,7 +38,7 @@ Uses alpha_risk to validate against position limits
 
 ## Data Sources
 
-- **Binance API** - Price data and technical indicators (free)
+- **CoinGecko API** - Price data and technical indicators (free)
 - **DexScreener** - DEX market data (free)
 - **0x API** - Swap execution (free)
 - **BlockRun Twitter** - Sentiment analysis (paid, requires wallet)
