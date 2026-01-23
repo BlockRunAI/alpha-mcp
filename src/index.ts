@@ -4,28 +4,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import Database from "better-sqlite3";
+import { LLMClient } from "@blockrun/llm";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-
-// Dynamic import for @blockrun/llm (ESM export path is broken)
-let LLMClient: any;
-const loadLLM = async () => {
-  try {
-    // Try normal import first (in case package is fixed)
-    const llm = await import("@blockrun/llm");
-    LLMClient = llm.LLMClient;
-  } catch {
-    // Fall back to direct file path if exports are broken
-    const { createRequire } = await import("module");
-    const require = createRequire(import.meta.url);
-    const llmPath = require.resolve("@blockrun/llm");
-    // The CJS file is index.cjs in the same directory
-    const cjsPath = llmPath.replace("index.js", "index.cjs");
-    const llm = require(cjsPath);
-    LLMClient = llm.LLMClient;
-  }
-};
 
 // ============================================================================
 // Constants
@@ -254,9 +236,9 @@ function loadWallet(): { address: string; privateKey: string } | null {
 }
 
 // BlockRun LLM Client (lazy initialized)
-let blockrunClient: any = null;
+let blockrunClient: LLMClient | null = null;
 
-function getBlockRunClient(): any {
+function getBlockRunClient(): LLMClient | null {
   if (blockrunClient) return blockrunClient;
 
   // Try to load private key from session file (same as blockrun-mcp)
@@ -949,9 +931,6 @@ server.tool(
 // ============================================================================
 
 async function main() {
-  // Load @blockrun/llm dynamically (ESM export is broken)
-  await loadLLM();
-
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error(`@blockrun/alpha MCP server v${VERSION} running`);
