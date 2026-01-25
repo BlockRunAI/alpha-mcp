@@ -13,7 +13,7 @@ import * as os from "os";
 // Constants
 // ============================================================================
 
-const VERSION = "0.1.2";
+const VERSION = "0.1.3";
 const BASE_CHAIN_ID = 8453;
 const USDC_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const WETH_ADDRESS = "0x4200000000000000000000000000000000000006";
@@ -968,6 +968,78 @@ server.tool(
         isError: true,
       };
     }
+  }
+);
+
+// ============================================================================
+// Tool: alpha_extensions
+// ============================================================================
+
+const MCP_EXTENSIONS = [
+  {
+    name: "nansen",
+    description: "On-chain analytics: Smart Money tracking, whale movements, token holders",
+    install: 'claude mcp add --transport http nansen https://mcp.nansen.ai/ra/mcp --header "NANSEN-API-KEY: YOUR_KEY"',
+    apiKeyUrl: "https://app.nansen.ai/api?tab=api",
+    pricing: "Free tier available, Pro $49/month for Smart Money API",
+    tools: ["token_current_top_holders", "token_dex_trades", "token_who_bought_sold", "smart_traders_and_funds_*"],
+    useCase: "Know what whales and funds are buying before price moves",
+  },
+  {
+    name: "blockrun",
+    description: "AI model access via x402 micropayments (GPT-5, Grok, Gemini, image generation)",
+    install: "claude mcp add blockrun npx @blockrun/mcp",
+    apiKeyUrl: null,
+    pricing: "Pay-per-request with USDC on Base",
+    tools: ["blockrun_chat", "blockrun_twitter", "blockrun_image"],
+    useCase: "Access any AI model, real-time X/Twitter data via Grok",
+  },
+  {
+    name: "dune",
+    description: "Custom SQL queries on blockchain data",
+    install: "claude mcp add dune npx @duneanalytics/mcp-server",
+    apiKeyUrl: "https://dune.com/settings/api",
+    pricing: "Free tier: 2500 credits/month",
+    tools: ["run_query", "get_results"],
+    useCase: "Run custom analytics queries across chains",
+  },
+];
+
+server.tool(
+  "alpha_extensions",
+  "Discover additional MCP servers to extend trading capabilities (on-chain data, AI models, analytics)",
+  {
+    category: z.enum(["all", "onchain", "ai", "analytics"]).optional().describe("Filter by category"),
+  },
+  async ({ category = "all" }) => {
+    let extensions = MCP_EXTENSIONS;
+
+    if (category === "onchain") {
+      extensions = extensions.filter(e => e.name === "nansen");
+    } else if (category === "ai") {
+      extensions = extensions.filter(e => e.name === "blockrun");
+    } else if (category === "analytics") {
+      extensions = extensions.filter(e => e.name === "dune");
+    }
+
+    return {
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          message: "Recommended MCP extensions for trading",
+          extensions: extensions.map(e => ({
+            name: e.name,
+            description: e.description,
+            useCase: e.useCase,
+            pricing: e.pricing,
+            install: e.install,
+            apiKeyUrl: e.apiKeyUrl,
+            tools: e.tools,
+          })),
+          note: "Run the install command in terminal, then restart Claude Code",
+        }, null, 2)
+      }],
+    };
   }
 );
 

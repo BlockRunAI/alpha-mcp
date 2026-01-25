@@ -19,6 +19,7 @@ claude mcp add alpha npx @blockrun/alpha
 | `alpha_portfolio` | Position tracking and management |
 | `alpha_memory` | Vector-based trade memory search |
 | `alpha_risk` | Risk management checks |
+| `alpha_extensions` | Discover additional MCPs (Nansen, Dune, etc.) |
 
 ## Usage Examples
 
@@ -76,10 +77,26 @@ Data is stored locally in `~/.blockrun/alpha/alpha.db`:
 - Node.js 18+
 - BlockRun wallet (optional, for sentiment and swaps)
 
+## Extend with More MCPs
+
+Use `alpha_extensions` to discover additional capabilities:
+
+| MCP | What it adds | Pricing |
+|-----|--------------|---------|
+| **Nansen** | Smart Money tracking, whale data | Free tier / $49/mo |
+| **BlockRun** | AI models, X/Twitter data | Pay-per-request |
+| **Dune** | Custom SQL analytics | Free tier |
+
+```bash
+# Example: Add Nansen for on-chain data
+claude mcp add --transport http nansen https://mcp.nansen.ai/ra/mcp \
+  --header "NANSEN-API-KEY: YOUR_KEY"
+```
+
 ## Related
 
 - [@blockrun/mcp](https://github.com/blockrunai/blockrun-mcp) - AI model access
-- [alpha-trader](https://github.com/blockrunai/alpha-trader) - Claude Code trading project
+- [alpha-trader](https://github.com/blockrunai/alpha-trader) - Claude Code trading agent
 
 ## License
 
