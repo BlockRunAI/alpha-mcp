@@ -13,7 +13,7 @@ import * as os from "os";
 // Constants
 // ============================================================================
 
-const VERSION = "0.1.0";
+const VERSION = "0.1.2";
 const BASE_CHAIN_ID = 8453;
 const USDC_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const WETH_ADDRESS = "0x4200000000000000000000000000000000000006";
@@ -196,26 +196,59 @@ async function fetchDexScreenerSearch(query: string): Promise<any> {
   return response.json();
 }
 
-async function fetch0xQuote(
+// DEX Aggregator Quote (supports multiple aggregators)
+async function fetchSwapQuote(
   sellToken: string,
   buyToken: string,
   sellAmount: string,
   chainId: number = BASE_CHAIN_ID
-): Promise<any> {
-  const url = `https://api.0x.org/swap/v1/quote?sellToken=${sellToken}&buyToken=${buyToken}&sellAmount=${sellAmount}&chainId=${chainId}`;
-
-  const response = await fetch(url, {
-    headers: {
-      "0x-api-key": process.env.ZEROX_API_KEY || "",
+): Promise<{ quote: any; aggregator: string }> {
+  // Try 1inch first (if API key available)
+  if (process.env.ONEINCH_API_KEY) {
+    try {
+      const url = `https://api.1inch.dev/swap/v6.0/${chainId}/quote?src=${sellToken}&dst=${buyToken}&amount=${sellAmount}`;
+      const response = await fetch(url, {
+        headers: {
+          "Accept": "application/json",
+          "Authorization": `Bearer ${process.env.ONEINCH_API_KEY}`,
+        },
+      });
+      if (response.ok) {
+        const data = await response.json();
+        return { quote: data, aggregator: "1inch" };
+      }
+    } catch {
+      // Fall through to next aggregator
     }
-  });
-
-  if (!response.ok) {
-    const error = await response.text();
-    throw new Error(`0x API error: ${response.status} - ${error}`);
   }
 
-  return response.json();
+  // Try 0x (if API key available)
+  if (process.env.ZEROX_API_KEY) {
+    const url = `https://api.0x.org/swap/v1/quote?sellToken=${sellToken}&buyToken=${buyToken}&sellAmount=${sellAmount}&chainId=${chainId}`;
+    const response = await fetch(url, {
+      headers: {
+        "0x-api-key": process.env.ZEROX_API_KEY,
+      },
+    });
+    if (response.ok) {
+      const data = await response.json();
+      return { quote: data, aggregator: "0x" };
+    }
+  }
+
+  // Try Paraswap (no API key required)
+  try {
+    const url = `https://apiv5.paraswap.io/prices?srcToken=${sellToken}&destToken=${buyToken}&amount=${sellAmount}&srcDecimals=6&destDecimals=18&side=SELL&network=${chainId}`;
+    const response = await fetch(url);
+    if (response.ok) {
+      const data = await response.json();
+      return { quote: data, aggregator: "paraswap" };
+    }
+  } catch {
+    // Fall through
+  }
+
+  throw new Error("No swap aggregator available. Set ONEINCH_API_KEY or ZEROX_API_KEY environment variable.");
 }
 
 // ============================================================================
@@ -562,7 +595,7 @@ Max results to analyze: ${max_results}`,
 
 server.tool(
   "alpha_swap",
-  "Execute a token swap on Base chain via 0x aggregator",
+  "Get token swap quotes on Base chain (supports 1inch, 0x, Paraswap aggregators)",
   {
     fromToken: z.string().describe("Token to sell (e.g., 'USDC', 'ETH', or address)"),
     toToken: z.string().describe("Token to buy (e.g., 'ETH', 'USDC', or address)"),
@@ -595,12 +628,30 @@ server.tool(
       const decimals = fromToken.toUpperCase() === "USDC" ? 6 : 18;
       const sellAmount = (parseFloat(amount) * Math.pow(10, decimals)).toString();
 
-      // Get quote from 0x
-      const quote = await fetch0xQuote(sellToken, buyToken, sellAmount);
+      // Get quote from available aggregator
+      const { quote, aggregator } = await fetchSwapQuote(sellToken, buyToken, sellAmount);
+
+      // Calculate output amount based on aggregator response format
+      const toDecimals = toToken.toUpperCase() === "USDC" ? 6 : 18;
+      let outputAmount: string;
+      let gas: string | undefined;
+
+      if (aggregator === "1inch") {
+        outputAmount = (parseFloat(quote.dstAmount) / Math.pow(10, toDecimals)).toFixed(6);
+        gas = quote.gas;
+      } else if (aggregator === "0x") {
+        outputAmount = (parseFloat(quote.buyAmount) / Math.pow(10, toDecimals)).toFixed(6);
+        gas = quote.estimatedGas;
+      } else {
+        // paraswap
+        outputAmount = (parseFloat(quote.priceRoute?.destAmount || "0") / Math.pow(10, toDecimals)).toFixed(6);
+        gas = quote.priceRoute?.gasCost;
+      }
 
       // For now, just return the quote (actual execution requires signing)
       const result = {
         status: "quote_ready",
+        aggregator,
         from: {
           token: fromToken,
           amount: amount,
@@ -608,18 +659,12 @@ server.tool(
         },
         to: {
           token: toToken,
-          amount: (parseFloat(quote.buyAmount) / Math.pow(10, toToken.toUpperCase() === "USDC" ? 6 : 18)).toFixed(6),
+          amount: outputAmount,
           address: buyToken,
         },
-        price: quote.price,
-        gas: quote.estimatedGas,
+        gas,
         slippage: `${slippage}%`,
         note: "To execute, approve and sign the transaction. Execution coming in next version.",
-        quote: {
-          to: quote.to,
-          data: quote.data?.slice(0, 100) + "...",
-          value: quote.value,
-        }
       };
 
       return {

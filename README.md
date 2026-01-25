@@ -15,7 +15,7 @@ claude mcp add alpha npx @blockrun/alpha
 | `alpha_signal` | Technical analysis (RSI, MACD, EMA) via CoinGecko |
 | `alpha_dex` | DEX market data via DexScreener |
 | `alpha_sentiment` | Social sentiment analysis (requires BlockRun wallet) |
-| `alpha_swap` | Token swaps on Base via 0x |
+| `alpha_swap` | Token swap quotes via 1inch/0x/Paraswap |
 | `alpha_portfolio` | Position tracking and management |
 | `alpha_memory` | Vector-based trade memory search |
 | `alpha_risk` | Risk management checks |
@@ -40,8 +40,19 @@ Uses alpha_risk to validate against position limits
 
 - **CoinGecko API** - Price data and technical indicators (free)
 - **DexScreener** - DEX market data (free)
-- **0x API** - Swap execution (free)
+- **Swap Aggregators** - Uses first available:
+  - 1inch (set `ONEINCH_API_KEY`)
+  - 0x (set `ZEROX_API_KEY`)
+  - Paraswap (no key required, default fallback)
 - **BlockRun Twitter** - Sentiment analysis (paid, requires wallet)
+
+## Environment Variables
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `ONEINCH_API_KEY` | No | 1inch API key for best rates |
+| `ZEROX_API_KEY` | No | 0x API key as alternative |
+| (none) | - | Falls back to Paraswap (free, no key) |
 
 ## Risk Limits (Hardcoded)
 

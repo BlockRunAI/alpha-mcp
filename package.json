@@ -1,6 +1,6 @@
 {
   "name": "@blockrun/alpha",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "AI-powered crypto trading MCP server with technical analysis, sentiment, and execution tools",
   "main": "dist/index.js",
