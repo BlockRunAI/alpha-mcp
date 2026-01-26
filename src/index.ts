@@ -14,19 +14,61 @@ import {
   http,
   parseAbi,
   formatUnits,
+  encodeFunctionData,
   type Hex,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { base } from "viem/chains";
+import { base, baseSepolia } from "viem/chains";
+import {
+  toCoinbaseSmartAccount,
+  createBundlerClient,
+  type SmartAccount,
+} from "viem/account-abstraction";
 
 // ============================================================================
 // Constants
 // ============================================================================
 
-const VERSION = "0.1.4";
+const VERSION = "0.2.0"; // Smart Wallet support
+
+// Get Paymaster URL from environment (for gasless transactions)
+function getPaymasterUrl(): string | undefined {
+  return process.env.PAYMASTER_URL || process.env.CDP_PAYMASTER_URL;
+}
+
+// Detect if we're on testnet based on Paymaster URL
+function isTestnet(): boolean {
+  const paymasterUrl = getPaymasterUrl();
+  return paymasterUrl?.includes("base-sepolia") ?? false;
+}
+
+// Get the appropriate chain configuration
+function getChainConfig() {
+  const testnet = isTestnet();
+  return {
+    chain: testnet ? baseSepolia : base,
+    chainId: testnet ? 84532 : 8453,
+    usdc: testnet
+      ? "0x036CbD53842c5426634e7929541eC2318f3dCF7e" // Base Sepolia USDC
+      : "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // Base Mainnet USDC
+    weth: testnet
+      ? "0x4200000000000000000000000000000000000006" // Same on both
+      : "0x4200000000000000000000000000000000000006",
+    rpcUrl: testnet
+      ? "https://sepolia.base.org"
+      : "https://mainnet.base.org",
+  };
+}
+
+// Legacy constants (for backwards compatibility)
 const BASE_CHAIN_ID = 8453;
 const USDC_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const WETH_ADDRESS = "0x4200000000000000000000000000000000000006";
+
+// Check if Smart Wallet mode is enabled
+function isSmartWalletEnabled(): boolean {
+  return !!getPaymasterUrl();
+}
 
 // Risk limits (hardcoded for safety)
 const RISK_LIMITS = {
@@ -265,23 +307,28 @@ async function fetchSwapQuote(
 // Wallet Functions
 // ============================================================================
 
-function getWalletPath(): string {
-  return path.join(os.homedir(), ".blockrun", "wallet.json");
+function getSessionPath(): string {
+  return path.join(os.homedir(), ".blockrun", ".session");
 }
 
 function loadWallet(): { address: string; privateKey: string } | null {
-  const walletPath = getWalletPath();
-  if (!fs.existsSync(walletPath)) {
+  const sessionPath = getSessionPath();
+  if (!fs.existsSync(sessionPath)) {
     return null;
   }
-  const data = JSON.parse(fs.readFileSync(walletPath, "utf-8"));
-  return data;
+  const privateKey = fs.readFileSync(sessionPath, "utf-8").trim();
+  if (!privateKey.startsWith("0x")) {
+    return null;
+  }
+  const account = privateKeyToAccount(privateKey as Hex);
+  return { address: account.address, privateKey };
 }
 
-// Base RPC client
+// Base RPC client (dynamic chain based on Paymaster URL)
+const chainConfig = getChainConfig();
 const publicClient = createPublicClient({
-  chain: base,
-  transport: http("https://mainnet.base.org"),
+  chain: chainConfig.chain,
+  transport: http(chainConfig.rpcUrl),
 });
 
 // ERC20 ABI for balance and approve
@@ -294,8 +341,9 @@ const ERC20_ABI = parseAbi([
 // Get USDC balance for an address
 async function getUsdcBalance(address: string): Promise<number> {
   try {
+    const config = getChainConfig();
     const balance = await publicClient.readContract({
-      address: USDC_ADDRESS as Hex,
+      address: config.usdc as Hex,
       abi: ERC20_ABI,
       functionName: "balanceOf",
       args: [address as Hex],
@@ -324,11 +372,12 @@ async function executeSwap(
   value: string = "0"
 ): Promise<string> {
   const account = privateKeyToAccount(wallet.privateKey as Hex);
+  const config = getChainConfig();
 
   const walletClient = createWalletClient({
     account,
-    chain: base,
-    transport: http("https://mainnet.base.org"),
+    chain: config.chain,
+    transport: http(config.rpcUrl),
   });
 
   const hash = await walletClient.sendTransaction({
@@ -348,11 +397,12 @@ async function approveToken(
   amount: bigint
 ): Promise<string> {
   const account = privateKeyToAccount(wallet.privateKey as Hex);
+  const config = getChainConfig();
 
   const walletClient = createWalletClient({
     account,
-    chain: base,
-    transport: http("https://mainnet.base.org"),
+    chain: config.chain,
+    transport: http(config.rpcUrl),
   });
 
   const hash = await walletClient.writeContract({
@@ -363,6 +413,98 @@ async function approveToken(
   });
 
   return hash;
+}
+
+// ============================================================================
+// Smart Wallet Functions (Gasless with Paymaster)
+// ============================================================================
+
+// Cache for smart account
+let cachedSmartAccount: SmartAccount | null = null;
+
+// Create Smart Wallet from EOA signer
+async function getSmartAccount(privateKey: string): Promise<SmartAccount> {
+  if (cachedSmartAccount) return cachedSmartAccount;
+
+  const owner = privateKeyToAccount(privateKey as Hex);
+
+  cachedSmartAccount = await toCoinbaseSmartAccount({
+    client: publicClient,
+    owners: [owner],
+    version: "1", // Coinbase Smart Wallet v1
+  });
+
+  return cachedSmartAccount;
+}
+
+// Get Smart Wallet address
+async function getSmartWalletAddress(privateKey: string): Promise<string> {
+  const smartAccount = await getSmartAccount(privateKey);
+  return smartAccount.address;
+}
+
+// Execute swap via Smart Wallet with Paymaster (gasless)
+async function executeSwapWithSmartWallet(
+  wallet: { privateKey: string },
+  to: string,
+  data: string,
+  value: string = "0"
+): Promise<string> {
+  const paymasterUrl = getPaymasterUrl();
+  if (!paymasterUrl) {
+    throw new Error("PAYMASTER_URL not set. Cannot use Smart Wallet without Paymaster.");
+  }
+
+  const smartAccount = await getSmartAccount(wallet.privateKey);
+  const config = getChainConfig();
+
+  const bundlerClient = createBundlerClient({
+    account: smartAccount,
+    chain: config.chain,
+    transport: http(paymasterUrl),
+    paymaster: true, // Enable paymaster for gas sponsorship
+  });
+
+  const userOpHash = await bundlerClient.sendUserOperation({
+    calls: [
+      {
+        to: to as Hex,
+        data: data as Hex,
+        value: BigInt(value),
+      },
+    ],
+  });
+
+  // Wait for the user operation to be included
+  const receipt = await bundlerClient.waitForUserOperationReceipt({
+    hash: userOpHash,
+  });
+
+  return receipt.receipt.transactionHash;
+}
+
+// Approve token via Smart Wallet (gasless)
+async function approveTokenWithSmartWallet(
+  wallet: { privateKey: string },
+  tokenAddress: string,
+  spenderAddress: string,
+  amount: bigint
+): Promise<string> {
+  const approveData = encodeFunctionData({
+    abi: ERC20_ABI,
+    functionName: "approve",
+    args: [spenderAddress as Hex, amount],
+  });
+
+  return executeSwapWithSmartWallet(wallet, tokenAddress, approveData, "0");
+}
+
+// Get the appropriate wallet address (EOA or Smart Wallet)
+async function getActiveWalletAddress(wallet: { address: string; privateKey: string }): Promise<string> {
+  if (isSmartWalletEnabled()) {
+    return getSmartWalletAddress(wallet.privateKey);
+  }
+  return wallet.address;
 }
 
 // BlockRun LLM Client (lazy initialized)
@@ -712,11 +854,12 @@ server.tool(
         };
       }
 
-      // Resolve token addresses
+      // Resolve token addresses (dynamic based on network)
+      const config = getChainConfig();
       const tokenMap: Record<string, string> = {
-        "USDC": USDC_ADDRESS,
-        "ETH": WETH_ADDRESS,
-        "WETH": WETH_ADDRESS,
+        "USDC": config.usdc,
+        "ETH": config.weth,
+        "WETH": config.weth,
       };
 
       const sellToken = tokenMap[fromToken.toUpperCase()] || fromToken;
@@ -726,17 +869,23 @@ server.tool(
       const decimals = fromToken.toUpperCase() === "USDC" ? 6 : 18;
       const sellAmount = (parseFloat(amount) * Math.pow(10, decimals)).toString();
 
+      // Determine which wallet address to use (Smart Wallet or EOA)
+      const useSmartWallet = isSmartWalletEnabled();
+      const activeAddress = useSmartWallet
+        ? await getSmartWalletAddress(wallet.privateKey)
+        : wallet.address;
+
       // Check balance before proceeding
       if (execute) {
         const balance = fromToken.toUpperCase() === "USDC"
-          ? await getUsdcBalance(wallet.address)
-          : await getEthBalance(wallet.address);
+          ? await getUsdcBalance(activeAddress)
+          : await getEthBalance(activeAddress);
 
         if (balance < parseFloat(amount)) {
           return {
             content: [{
               type: "text",
-              text: `Insufficient balance. Have: ${balance.toFixed(4)} ${fromToken}, Need: ${amount} ${fromToken}`
+              text: `Insufficient balance. Have: ${balance.toFixed(4)} ${fromToken}, Need: ${amount} ${fromToken}\nWallet: ${activeAddress} (${useSmartWallet ? "Smart Wallet" : "EOA"})`
             }],
             isError: true,
           };
@@ -787,18 +936,29 @@ server.tool(
 
         // Approve token if selling ERC20 (not ETH)
         if (fromToken.toUpperCase() !== "ETH" && fromToken.toUpperCase() !== "WETH") {
-          const approveHash = await approveToken(
-            wallet,
-            sellToken,
-            txTo,
-            BigInt(sellAmount)
-          );
-          // Wait for approval (simplified - in production would wait for confirmation)
-          await new Promise(resolve => setTimeout(resolve, 2000));
+          if (useSmartWallet) {
+            await approveTokenWithSmartWallet(
+              wallet,
+              sellToken,
+              txTo,
+              BigInt(sellAmount)
+            );
+          } else {
+            await approveToken(
+              wallet,
+              sellToken,
+              txTo,
+              BigInt(sellAmount)
+            );
+            // Wait for approval (simplified - in production would wait for confirmation)
+            await new Promise(resolve => setTimeout(resolve, 2000));
+          }
         }
 
-        // Execute the swap
-        const txHash = await executeSwap(wallet, txTo, txData, txValue || "0");
+        // Execute the swap (use Smart Wallet if enabled for gasless)
+        const txHash = useSmartWallet
+          ? await executeSwapWithSmartWallet(wallet, txTo, txData, txValue || "0")
+          : await executeSwap(wallet, txTo, txData, txValue || "0");
 
         // Record trade in database
         db.prepare(
@@ -821,6 +981,8 @@ server.tool(
               txHash,
               explorer: `https://basescan.org/tx/${txHash}`,
               aggregator,
+              walletType: useSmartWallet ? "Smart Wallet (gasless)" : "EOA",
+              walletAddress: activeAddress,
               from: { token: fromToken, amount },
               to: { token: toToken, amount: outputAmount },
             }, null, 2)
@@ -832,6 +994,8 @@ server.tool(
       const result = {
         status: "quote_ready",
         aggregator,
+        walletType: useSmartWallet ? "Smart Wallet (gasless)" : "EOA",
+        walletAddress: useSmartWallet ? await getSmartWalletAddress(wallet.privateKey) : wallet.address,
         from: {
           token: fromToken,
           amount: amount,
@@ -842,9 +1006,11 @@ server.tool(
           amount: outputAmount,
           address: buyToken,
         },
-        gas,
+        gas: useSmartWallet ? "sponsored by Paymaster" : gas,
         slippage: `${slippage}%`,
-        note: "Set execute=true to execute this swap",
+        note: useSmartWallet
+          ? "Set execute=true to execute this gasless swap"
+          : "Set execute=true to execute this swap (requires ETH for gas)",
       };
 
       return {
@@ -1067,17 +1233,48 @@ server.tool(
   async ({ action, proposed_trade }) => {
     try {
       if (action === "limits") {
+        // Get wallet info for limits display
+        const wallet = loadWallet();
+        let walletInfo: any = { status: "not_configured" };
+
+        if (wallet) {
+          const useSmartWallet = isSmartWalletEnabled();
+          const activeAddress = useSmartWallet
+            ? await getSmartWalletAddress(wallet.privateKey)
+            : wallet.address;
+
+          const usdcBalance = await getUsdcBalance(activeAddress);
+          const ethBalance = await getEthBalance(activeAddress);
+
+          walletInfo = {
+            status: "configured",
+            address: activeAddress,
+            type: useSmartWallet ? "Smart Wallet (gasless)" : "EOA",
+            balances: {
+              usdc: usdcBalance,
+              eth: ethBalance,
+              total_usd: usdcBalance + (ethBalance * 3300), // Approximate
+            },
+          };
+        }
+
         return {
           content: [{
             type: "text",
             text: JSON.stringify({
+              wallet: walletInfo,
               risk_limits: {
                 max_position_size: `${RISK_LIMITS.maxPositionSize * 100}% of portfolio`,
                 max_total_exposure: `${RISK_LIMITS.maxTotalExposure * 100}% of portfolio`,
                 max_daily_loss: `${RISK_LIMITS.maxDailyLoss * 100}% triggers trading halt`,
                 min_cash_reserve: `${RISK_LIMITS.minCashReserve * 100}% must remain in cash`,
                 stop_loss: `${RISK_LIMITS.stopLossPercent * 100}% per position`,
-              }
+              },
+              note: walletInfo.status === "not_configured"
+                ? "Run 'blockrun_setup' to create wallet, then send USDC on Base"
+                : walletInfo.balances.total_usd < 10
+                  ? `Send USDC to ${walletInfo.address} on Base network to start trading`
+                  : "Wallet ready for trading",
             }, null, 2)
           }],
         };
@@ -1096,9 +1293,15 @@ server.tool(
           };
         }
 
+        // Get the active wallet address (Smart Wallet or EOA)
+        const useSmartWallet = isSmartWalletEnabled();
+        const activeAddress = useSmartWallet
+          ? await getSmartWalletAddress(wallet.privateKey)
+          : wallet.address;
+
         // Get real USDC balance from wallet
-        const usdcBalance = await getUsdcBalance(wallet.address);
-        const ethBalance = await getEthBalance(wallet.address);
+        const usdcBalance = await getUsdcBalance(activeAddress);
+        const ethBalance = await getEthBalance(activeAddress);
 
         // Get current portfolio state
         const positions = db.prepare("SELECT * FROM positions").all() as any[];
@@ -1149,7 +1352,8 @@ server.tool(
                 cash_eth: ethBalance,
                 cash_total_usd: cashUsd,
               },
-              wallet: wallet.address,
+              wallet: activeAddress,
+              walletType: useSmartWallet ? "Smart Wallet (gasless)" : "EOA",
               issues: issues.length > 0 ? issues : ["All risk checks passed"],
               recommendation: approved ? "Trade approved" : "Trade rejected - adjust size or wait",
             }, null, 2)
@@ -1249,7 +1453,15 @@ server.tool(
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
+
+  const config = getChainConfig();
+  const networkMode = isTestnet() ? "TESTNET (Base Sepolia)" : "MAINNET (Base)";
+  const walletMode = isSmartWalletEnabled() ? "Smart Wallet (Gasless)" : "EOA Wallet";
+
   console.error(`@blockrun/alpha MCP server v${VERSION} running`);
+  console.error(`  Network: ${networkMode}`);
+  console.error(`  Wallet: ${walletMode}`);
+  console.error(`  USDC: ${config.usdc}`);
 }
 
 main().catch(console.error);
