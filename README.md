@@ -15,7 +15,7 @@ claude mcp add alpha npx @blockrun/alpha
 | `alpha_signal` | Technical analysis (RSI, MACD, EMA) via CoinGecko |
 | `alpha_dex` | DEX market data via DexScreener |
 | `alpha_sentiment` | Social sentiment analysis (requires BlockRun wallet) |
-| `alpha_swap` | Token swap quotes via 1inch/0x/Paraswap |
+| `alpha_swap` | Token swap quotes + execution on Base |
 | `alpha_portfolio` | Position tracking and management |
 | `alpha_memory` | Vector-based trade memory search |
 | `alpha_risk` | Risk management checks |
@@ -35,6 +35,9 @@ Uses alpha_memory for semantic search
 
 > "Check if $500 ETH buy passes risk limits"
 Uses alpha_risk to validate against position limits
+
+> "Swap 100 USDC for ETH"
+Uses alpha_swap with execute=true to swap on Base
 ```
 
 ## Data Sources

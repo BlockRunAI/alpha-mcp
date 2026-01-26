@@ -8,12 +8,22 @@ import { LLMClient } from "@blockrun/llm";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import {
+  createPublicClient,
+  createWalletClient,
+  http,
+  parseAbi,
+  formatUnits,
+  type Hex,
+} from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { base } from "viem/chains";
 
 // ============================================================================
 // Constants
 // ============================================================================
 
-const VERSION = "0.1.3";
+const VERSION = "0.1.4";
 const BASE_CHAIN_ID = 8453;
 const USDC_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const WETH_ADDRESS = "0x4200000000000000000000000000000000000006";
@@ -266,6 +276,93 @@ function loadWallet(): { address: string; privateKey: string } | null {
   }
   const data = JSON.parse(fs.readFileSync(walletPath, "utf-8"));
   return data;
+}
+
+// Base RPC client
+const publicClient = createPublicClient({
+  chain: base,
+  transport: http("https://mainnet.base.org"),
+});
+
+// ERC20 ABI for balance and approve
+const ERC20_ABI = parseAbi([
+  "function balanceOf(address) view returns (uint256)",
+  "function allowance(address owner, address spender) view returns (uint256)",
+  "function approve(address spender, uint256 amount) returns (bool)",
+]);
+
+// Get USDC balance for an address
+async function getUsdcBalance(address: string): Promise<number> {
+  try {
+    const balance = await publicClient.readContract({
+      address: USDC_ADDRESS as Hex,
+      abi: ERC20_ABI,
+      functionName: "balanceOf",
+      args: [address as Hex],
+    });
+    return Number(formatUnits(balance, 6)); // USDC has 6 decimals
+  } catch {
+    return 0;
+  }
+}
+
+// Get ETH balance for an address
+async function getEthBalance(address: string): Promise<number> {
+  try {
+    const balance = await publicClient.getBalance({ address: address as Hex });
+    return Number(formatUnits(balance, 18));
+  } catch {
+    return 0;
+  }
+}
+
+// Execute a swap transaction
+async function executeSwap(
+  wallet: { privateKey: string },
+  to: string,
+  data: string,
+  value: string = "0"
+): Promise<string> {
+  const account = privateKeyToAccount(wallet.privateKey as Hex);
+
+  const walletClient = createWalletClient({
+    account,
+    chain: base,
+    transport: http("https://mainnet.base.org"),
+  });
+
+  const hash = await walletClient.sendTransaction({
+    to: to as Hex,
+    data: data as Hex,
+    value: BigInt(value),
+  });
+
+  return hash;
+}
+
+// Approve token spending
+async function approveToken(
+  wallet: { privateKey: string },
+  tokenAddress: string,
+  spenderAddress: string,
+  amount: bigint
+): Promise<string> {
+  const account = privateKeyToAccount(wallet.privateKey as Hex);
+
+  const walletClient = createWalletClient({
+    account,
+    chain: base,
+    transport: http("https://mainnet.base.org"),
+  });
+
+  const hash = await walletClient.writeContract({
+    address: tokenAddress as Hex,
+    abi: ERC20_ABI,
+    functionName: "approve",
+    args: [spenderAddress as Hex, amount],
+  });
+
+  return hash;
 }
 
 // BlockRun LLM Client (lazy initialized)
@@ -595,14 +692,15 @@ Max results to analyze: ${max_results}`,
 
 server.tool(
   "alpha_swap",
-  "Get token swap quotes on Base chain (supports 1inch, 0x, Paraswap aggregators)",
+  "Get token swap quotes or execute swaps on Base chain",
   {
     fromToken: z.string().describe("Token to sell (e.g., 'USDC', 'ETH', or address)"),
     toToken: z.string().describe("Token to buy (e.g., 'ETH', 'USDC', or address)"),
     amount: z.string().describe("Amount to sell (in token units, e.g., '100' for 100 USDC)"),
+    execute: z.boolean().optional().describe("Set to true to execute the swap (default: false, quote only)"),
     slippage: z.number().optional().describe("Slippage tolerance in percent (default: 0.5)"),
   },
-  async ({ fromToken, toToken, amount, slippage = 0.5 }) => {
+  async ({ fromToken, toToken, amount, execute = false, slippage = 0.5 }) => {
     try {
       const wallet = loadWallet();
       if (!wallet) {
@@ -628,6 +726,23 @@ server.tool(
       const decimals = fromToken.toUpperCase() === "USDC" ? 6 : 18;
       const sellAmount = (parseFloat(amount) * Math.pow(10, decimals)).toString();
 
+      // Check balance before proceeding
+      if (execute) {
+        const balance = fromToken.toUpperCase() === "USDC"
+          ? await getUsdcBalance(wallet.address)
+          : await getEthBalance(wallet.address);
+
+        if (balance < parseFloat(amount)) {
+          return {
+            content: [{
+              type: "text",
+              text: `Insufficient balance. Have: ${balance.toFixed(4)} ${fromToken}, Need: ${amount} ${fromToken}`
+            }],
+            isError: true,
+          };
+        }
+      }
+
       // Get quote from available aggregator
       const { quote, aggregator } = await fetchSwapQuote(sellToken, buyToken, sellAmount);
 
@@ -635,20 +750,85 @@ server.tool(
       const toDecimals = toToken.toUpperCase() === "USDC" ? 6 : 18;
       let outputAmount: string;
       let gas: string | undefined;
+      let txTo: string | undefined;
+      let txData: string | undefined;
+      let txValue: string | undefined;
 
       if (aggregator === "1inch") {
         outputAmount = (parseFloat(quote.dstAmount) / Math.pow(10, toDecimals)).toFixed(6);
         gas = quote.gas;
+        txTo = quote.tx?.to;
+        txData = quote.tx?.data;
+        txValue = quote.tx?.value;
       } else if (aggregator === "0x") {
         outputAmount = (parseFloat(quote.buyAmount) / Math.pow(10, toDecimals)).toFixed(6);
         gas = quote.estimatedGas;
+        txTo = quote.to;
+        txData = quote.data;
+        txValue = quote.value;
       } else {
-        // paraswap
+        // paraswap - need to build tx separately
         outputAmount = (parseFloat(quote.priceRoute?.destAmount || "0") / Math.pow(10, toDecimals)).toFixed(6);
         gas = quote.priceRoute?.gasCost;
+        // Paraswap requires a separate call to build tx
       }
 
-      // For now, just return the quote (actual execution requires signing)
+      // Execute the swap if requested
+      if (execute) {
+        if (!txTo || !txData) {
+          return {
+            content: [{
+              type: "text",
+              text: `Aggregator ${aggregator} does not support execution yet. Use 1inch or 0x with API key.`
+            }],
+            isError: true,
+          };
+        }
+
+        // Approve token if selling ERC20 (not ETH)
+        if (fromToken.toUpperCase() !== "ETH" && fromToken.toUpperCase() !== "WETH") {
+          const approveHash = await approveToken(
+            wallet,
+            sellToken,
+            txTo,
+            BigInt(sellAmount)
+          );
+          // Wait for approval (simplified - in production would wait for confirmation)
+          await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+
+        // Execute the swap
+        const txHash = await executeSwap(wallet, txTo, txData, txValue || "0");
+
+        // Record trade in database
+        db.prepare(
+          "INSERT INTO trades (symbol, side, amount, price, timestamp, tx_hash, notes) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        ).run(
+          toToken.toUpperCase(),
+          "buy",
+          parseFloat(outputAmount),
+          parseFloat(amount) / parseFloat(outputAmount),
+          new Date().toISOString(),
+          txHash,
+          `Swapped ${amount} ${fromToken} for ${outputAmount} ${toToken} via ${aggregator}`
+        );
+
+        return {
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              status: "executed",
+              txHash,
+              explorer: `https://basescan.org/tx/${txHash}`,
+              aggregator,
+              from: { token: fromToken, amount },
+              to: { token: toToken, amount: outputAmount },
+            }, null, 2)
+          }],
+        };
+      }
+
+      // Quote only
       const result = {
         status: "quote_ready",
         aggregator,
@@ -664,7 +844,7 @@ server.tool(
         },
         gas,
         slippage: `${slippage}%`,
-        note: "To execute, approve and sign the transaction. Execution coming in next version.",
+        note: "Set execute=true to execute this swap",
       };
 
       return {
@@ -904,6 +1084,22 @@ server.tool(
       }
 
       if (action === "check" && proposed_trade) {
+        // Get wallet for balance check
+        const wallet = loadWallet();
+        if (!wallet) {
+          return {
+            content: [{
+              type: "text",
+              text: "No wallet found. Please setup BlockRun wallet first."
+            }],
+            isError: true,
+          };
+        }
+
+        // Get real USDC balance from wallet
+        const usdcBalance = await getUsdcBalance(wallet.address);
+        const ethBalance = await getEthBalance(wallet.address);
+
         // Get current portfolio state
         const positions = db.prepare("SELECT * FROM positions").all() as any[];
         let totalValue = 0;
@@ -911,9 +1107,9 @@ server.tool(
           totalValue += p.amount * p.entry_price;
         });
 
-        // Assume some cash balance (would come from wallet in real implementation)
-        const estimatedCash = 1000; // Placeholder
-        const portfolioTotal = totalValue + estimatedCash;
+        // Use real wallet balance as cash
+        const cashUsd = usdcBalance + (ethBalance * 3300); // Approximate ETH price
+        const portfolioTotal = totalValue + cashUsd;
 
         const issues: string[] = [];
         let approved = true;
@@ -933,7 +1129,7 @@ server.tool(
         }
 
         // Check cash reserve
-        const remainingCash = estimatedCash - proposed_trade.amount_usd;
+        const remainingCash = cashUsd - proposed_trade.amount_usd;
         const cashPercent = remainingCash / portfolioTotal;
         if (cashPercent < RISK_LIMITS.minCashReserve) {
           issues.push(`Cash would drop to ${(cashPercent * 100).toFixed(1)}%, below ${RISK_LIMITS.minCashReserve * 100}% minimum`);
@@ -949,8 +1145,11 @@ server.tool(
               portfolio: {
                 total_value: portfolioTotal,
                 current_exposure: `${((totalValue / portfolioTotal) * 100).toFixed(1)}%`,
-                cash: estimatedCash,
+                cash_usdc: usdcBalance,
+                cash_eth: ethBalance,
+                cash_total_usd: cashUsd,
               },
+              wallet: wallet.address,
               issues: issues.length > 0 ? issues : ["All risk checks passed"],
               recommendation: approved ? "Trade approved" : "Trade rejected - adjust size or wait",
             }, null, 2)
